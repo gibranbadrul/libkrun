@@ -12,6 +12,9 @@ pub struct FsDeviceConfig {
     pub semantics: PermissionSemantics,
     pub shm_size: Option<usize>,
     pub read_only: bool,
+    /// Bounds the logical size of the shared directory: a write past it
+    /// fails with ENOSPC. None for no bound.
+    pub quota_bytes: Option<u64>,
     #[cfg(not(feature = "aws-nitro"))]
     pub virtual_entries: Vec<VirtualDirEntry>,
 }

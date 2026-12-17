@@ -20,6 +20,7 @@ use super::descriptor_utils::{Reader, Writer};
 use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
 use super::passthrough::{self, PassthroughFs};
+use super::quota::PassthroughFsQuota;
 use super::read_only::PassthroughFsRo;
 use super::server::Server;
 use super::virtual_entry::VirtualDirEntry;
@@ -28,6 +29,7 @@ use crate::virtio::{InterruptTransport, VirtioShmRegion};
 enum FsServer {
     ReadWrite(Server<AugmentFs<PassthroughFs>>),
     ReadOnly(Server<AugmentFs<PassthroughFsRo>>),
+    Quota(Server<AugmentFs<PassthroughFsQuota>>),
     Null(Server<AugmentFs<NullFs>>),
 }
 
@@ -52,6 +54,15 @@ impl FsServer {
                 map_sender,
             ),
             FsServer::ReadOnly(s) => s.handle_message(
+                r,
+                w,
+                allow_idmap,
+                shm_region,
+                exit_code,
+                #[cfg(target_os = "macos")]
+                map_sender,
+            ),
+            FsServer::Quota(s) => s.handle_message(
                 r,
                 w,
                 allow_idmap,
@@ -98,6 +109,7 @@ impl FsWorker {
         shm_region: Option<VirtioShmRegion>,
         passthrough_cfg: Option<passthrough::Config>,
         read_only: bool,
+        quota_bytes: Option<u64>,
         virtual_entries: Vec<VirtualDirEntry>,
         stop_fd: EventFd,
         exit_code: Arc<AtomicI32>,
@@ -108,6 +120,15 @@ impl FsWorker {
             Some(cfg) if read_only => {
                 let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
                 FsServer::ReadOnly(Server::new(AugmentFs::new(
+                    inner,
+                    &inode_alloc,
+                    virtual_entries,
+                )))
+            }
+            Some(cfg) if quota_bytes.is_some() => {
+                let limit = quota_bytes.unwrap_or(u64::MAX);
+                let inner = PassthroughFsQuota::new(cfg, limit, inode_alloc.clone())?;
+                FsServer::Quota(Server::new(AugmentFs::new(
                     inner,
                     &inode_alloc,
                     virtual_entries,

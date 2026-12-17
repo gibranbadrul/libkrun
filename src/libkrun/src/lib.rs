@@ -623,6 +623,7 @@ pub unsafe extern "C" fn krun_set_root(ctx_id: u32, c_root_path: *const c_char) 
                 // Default to a conservative 512 MB window.
                 shm_size: Some(1 << 29),
                 read_only: false,
+                quota_bytes: None,
                 virtual_entries: {
                     #[allow(unused_mut)]
                     let mut v = Vec::new();
@@ -661,6 +662,40 @@ pub unsafe extern "C" fn krun_add_virtiofs2(
     shm_size: u64,
 ) -> i32 {
     krun_add_virtiofs4(ctx_id, c_tag, c_path, shm_size, false, 0)
+}
+
+/// Bounds the logical size of the virtio-fs share `c_tag`, which must
+/// already be added: a write that would take its regular files and symlinks
+/// past `quota_bytes` fails in the guest with ENOSPC, and statfs reports the
+/// bound. 0 removes the bound.
+#[allow(clippy::missing_safety_doc)]
+#[no_mangle]
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+pub unsafe extern "C" fn krun_set_virtiofs_quota(
+    ctx_id: u32,
+    c_tag: *const c_char,
+    quota_bytes: u64,
+) -> i32 {
+    if c_tag.is_null() {
+        return -libc::EINVAL;
+    }
+    let tag = match CStr::from_ptr(c_tag).to_str() {
+        Ok(tag) => tag,
+        Err(_) => return -libc::EINVAL,
+    };
+    match CTX_MAP.lock().unwrap().entry(ctx_id) {
+        Entry::Occupied(mut ctx_cfg) => {
+            let cfg = ctx_cfg.get_mut();
+            match cfg.vmr.fs.iter_mut().find(|fs| fs.fs_id == tag) {
+                Some(fs) if fs.shared_dir.is_some() => {
+                    fs.quota_bytes = (quota_bytes > 0).then_some(quota_bytes);
+                    KRUN_SUCCESS
+                }
+                _ => -libc::ENOENT,
+            }
+        }
+        Entry::Vacant(_) => -libc::ENOENT,
+    }
 }
 
 #[allow(clippy::missing_safety_doc)]
@@ -735,6 +770,7 @@ pub unsafe extern "C" fn krun_add_virtiofs4(
                 semantics,
                 shm_size: shm,
                 read_only,
+                quota_bytes: None,
                 virtual_entries,
             });
         }
@@ -2491,6 +2527,7 @@ pub unsafe extern "C" fn krun_set_root_disk_remount(
                 // Default to a conservative 512 MB window.
                 shm_size: Some(1 << 29),
                 read_only: false,
+                quota_bytes: None,
                 virtual_entries,
             });
 
