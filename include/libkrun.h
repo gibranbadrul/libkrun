@@ -386,6 +386,25 @@ int32_t krun_add_virtiofs4(uint32_t ctx_id, const char *c_tag,
                            const char *c_path, uint64_t shm_size,
                            bool read_only, uint32_t semantics);
 
+/*
+ * Bounds the logical size of a virtio-fs share added before: the sizes of its
+ * regular files, and of its symlinks by their target's length. A write that
+ * would take the share past the bound fails in the guest with ENOSPC, and
+ * statfs reports the bound. Removals, by the guest or the host, are counted
+ * before a write is refused.
+ *
+ * Arguments:
+ *  "ctx_id"         - the configuration context ID.
+ *  "c_tag"          - the tag the share was added with.
+ *  "quota_bytes"    - the bound in bytes, or 0 to remove it.
+ *
+ * Returns:
+ *  Zero on success or a negative error number on failure: -ENOENT if no share
+ *  with a host directory has the tag.
+ */
+int32_t krun_set_virtiofs_quota(uint32_t ctx_id, const char *c_tag,
+                                uint64_t quota_bytes);
+
 /* Send the VFKIT magic after establishing the connection,
    as required by gvproxy in vfkit mode. */
 #define NET_FLAG_VFKIT (1 << 0)
