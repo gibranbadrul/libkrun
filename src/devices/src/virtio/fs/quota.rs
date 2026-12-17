@@ -7,10 +7,13 @@
 //
 // Growth is charged before a request is passed on: a write past a file's end,
 // a setattr that grows a file, fallocate without KEEP_SIZE, copy_file_range
-// past the destination's end, a symlink, and a hard link. Removals are not
-// tracked one by one: a charge that would pass the limit first walks the
-// share again, so the count catches up with whatever was removed, by the
-// guest or by the host, before anything is refused.
+// past the destination's end, a symlink, and a hard link. What the host
+// changes in the shared directory does not pass through here, and neither
+// do removals, which are not tracked one by one. So the share is walked
+// again before a charge whenever the count is older than RECOUNT_AFTER, and
+// whenever the charge would pass the limit: the count catches up with what
+// the guest removed, and with what the host wrote or removed, before
+// anything is refused or let through.
 //
 // Every other request goes to the passthrough unchanged.
 
@@ -22,7 +25,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
@@ -38,6 +41,10 @@ use crate::virtio::bindings;
 
 type Inode = u64;
 type Handle = u64;
+
+/// How old a count may be before a charge walks the share again. It bounds
+/// what the host can write unseen to what it writes in this time.
+const RECOUNT_AFTER: Duration = Duration::from_secs(1);
 
 fn enospc() -> io::Error {
     io::Error::from_raw_os_error(libc::ENOSPC)
@@ -72,8 +79,23 @@ pub(crate) fn logical_size(root: &Path) -> io::Result<u64> {
 
 /// What the share holds, as far as the wrapper knows.
 struct Usage {
-    /// None until the share is first measured.
-    used: Option<u64>,
+    /// The last walk, plus what requests settled since. None until the share
+    /// is first walked.
+    counted: Option<u64>,
+    counted_at: Instant,
+    /// Charged to requests still running. A walk does not see all of their
+    /// growth yet, so it is kept apart from the count: a walk can only make
+    /// the total too high, never too low.
+    pending: u64,
+}
+
+impl Usage {
+    fn recount(&mut self, root: &Path) -> io::Result<u64> {
+        let counted = logical_size(root)?;
+        self.counted = Some(counted);
+        self.counted_at = Instant::now();
+        Ok(counted)
+    }
 }
 
 pub struct PassthroughFsQuota {
@@ -94,40 +116,56 @@ impl PassthroughFsQuota {
             inner: PassthroughFs::new(cfg, inode_alloc)?,
             root,
             limit,
-            usage: Mutex::new(Usage { used: None }),
+            usage: Mutex::new(Usage {
+                counted: None,
+                counted_at: Instant::now(),
+                pending: 0,
+            }),
         })
     }
 
-    /// Takes `grow` bytes from what is left, or fails with ENOSPC if even a
-    /// fresh count of the share leaves no room for them.
+    /// Reserves `grow` bytes for a request, or fails with ENOSPC if a fresh
+    /// count of the share leaves no room for them. The request then calls
+    /// `settle` with what it reserved and what it grew.
     fn charge(&self, grow: u64) -> io::Result<()> {
         if grow == 0 {
             return Ok(());
         }
         let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
-        let mut used = match usage.used {
-            Some(used) => used,
-            None => logical_size(&self.root)?,
+        let mut counted = match usage.counted {
+            Some(counted) if usage.counted_at.elapsed() < RECOUNT_AFTER => counted,
+            _ => usage.recount(&self.root)?,
         };
-        if used.saturating_add(grow) > self.limit {
-            used = logical_size(&self.root)?;
-            if used.saturating_add(grow) > self.limit {
-                usage.used = Some(used);
+        if counted.saturating_add(usage.pending).saturating_add(grow) > self.limit {
+            counted = usage.recount(&self.root)?;
+            if counted.saturating_add(usage.pending).saturating_add(grow) > self.limit {
                 return Err(enospc());
             }
         }
-        usage.used = Some(used + grow);
+        usage.pending += grow;
         Ok(())
     }
 
-    /// Gives back what a request charged and did not use.
-    fn refund(&self, bytes: u64) {
+    /// Ends a reservation: `grew` of the `reserved` bytes were used.
+    fn settle(&self, reserved: u64, grew: u64) {
+        if reserved == 0 && grew == 0 {
+            return;
+        }
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        usage.pending = usage.pending.saturating_sub(reserved);
+        if let Some(counted) = usage.counted.as_mut() {
+            *counted = counted.saturating_add(grew.min(reserved));
+        }
+    }
+
+    /// Takes off what a request freed.
+    fn shrink(&self, bytes: u64) {
         if bytes == 0 {
             return;
         }
         let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(used) = usage.used.as_mut() {
-            *used = used.saturating_sub(bytes);
+        if let Some(counted) = usage.counted.as_mut() {
+            *counted = counted.saturating_sub(bytes);
         }
     }
 
@@ -188,16 +226,15 @@ impl FileSystem for PassthroughFsQuota {
         let after = u64::try_from(attr.st_size).unwrap_or(0);
         let grow = after.saturating_sub(before);
         self.charge(grow)?;
-        match self.inner.setattr(ctx, inode, attr, handle, valid) {
-            Ok(done) => {
-                self.refund(before.saturating_sub(after));
-                Ok(done)
+        let done = self.inner.setattr(ctx, inode, attr, handle, valid);
+        match &done {
+            Ok(_) => {
+                self.settle(grow, grow);
+                self.shrink(before.saturating_sub(after));
             }
-            Err(error) => {
-                self.refund(grow);
-                Err(error)
-            }
+            Err(_) => self.settle(grow, 0),
         }
+        done
     }
 
     fn readlink(&self, ctx: Context, inode: Inode) -> io::Result<Vec<u8>> {
@@ -214,9 +251,9 @@ impl FileSystem for PassthroughFsQuota {
     ) -> io::Result<Entry> {
         let grow = linkname.to_bytes().len() as u64;
         self.charge(grow)?;
-        self.inner
-            .symlink(ctx, linkname, parent, name, extensions)
-            .inspect_err(|_| self.refund(grow))
+        let done = self.inner.symlink(ctx, linkname, parent, name, extensions);
+        self.settle(grow, if done.is_ok() { grow } else { 0 });
+        done
     }
 
     fn mknod(
@@ -276,9 +313,9 @@ impl FileSystem for PassthroughFsQuota {
         // The walk counts a file once for each of its names.
         let grow = self.size_of(ctx, inode, None)?;
         self.charge(grow)?;
-        self.inner
-            .link(ctx, inode, newparent, newname)
-            .inspect_err(|_| self.refund(grow))
+        let done = self.inner.link(ctx, inode, newparent, newname);
+        self.settle(grow, if done.is_ok() { grow } else { 0 });
+        done
     }
 
     fn open(
@@ -356,12 +393,11 @@ impl FileSystem for PassthroughFsQuota {
             flags,
         ) {
             Ok(written) => {
-                let grew = (start + written as u64).saturating_sub(before);
-                self.refund(grow - grew.min(grow));
+                self.settle(grow, (start + written as u64).saturating_sub(before));
                 Ok(written)
             }
             Err(error) => {
-                self.refund(grow);
+                self.settle(grow, 0);
                 Err(error)
             }
         }
@@ -392,9 +428,11 @@ impl FileSystem for PassthroughFsQuota {
             (offset + length).saturating_sub(before)
         };
         self.charge(grow)?;
-        self.inner
-            .fallocate(ctx, inode, handle, mode, offset, length)
-            .inspect_err(|_| self.refund(grow))
+        let done = self
+            .inner
+            .fallocate(ctx, inode, handle, mode, offset, length);
+        self.settle(grow, if done.is_ok() { grow } else { 0 });
+        done
     }
 
     fn release(
@@ -411,11 +449,15 @@ impl FileSystem for PassthroughFsQuota {
             .release(ctx, inode, flags, handle, flush, flock_release, lock_owner)
     }
 
+    // The block sizes are u64 on 64-bit hosts but not on every target.
+    #[allow(clippy::unnecessary_cast)]
     fn statfs(&self, ctx: Context, inode: Inode) -> io::Result<bindings::statvfs64> {
         let mut st = self.inner.statfs(ctx, inode)?;
         // Counted afresh: statfs is rare, and `df` must agree with ENOSPC.
-        let used = logical_size(&self.root)?;
-        self.usage.lock().unwrap_or_else(|e| e.into_inner()).used = Some(used);
+        let used = {
+            let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            usage.recount(&self.root)?.saturating_add(usage.pending)
+        };
         let unit = if st.f_frsize > 0 {
             st.f_frsize as u64
         } else {
@@ -548,12 +590,11 @@ impl FileSystem for PassthroughFsQuota {
             ctx, inode_in, handle_in, offset_in, inode_out, handle_out, offset_out, len, flags,
         ) {
             Ok(copied) => {
-                let grew = (offset_out + copied as u64).saturating_sub(before);
-                self.refund(grow - grew.min(grow));
+                self.settle(grow, (offset_out + copied as u64).saturating_sub(before));
                 Ok(copied)
             }
             Err(error) => {
-                self.refund(grow);
+                self.settle(grow, 0);
                 Err(error)
             }
         }
