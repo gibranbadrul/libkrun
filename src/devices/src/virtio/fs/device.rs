@@ -53,6 +53,7 @@ pub struct Fs {
     passthrough_cfg: Option<passthrough::Config>,
     read_only: bool,
     quota_bytes: Option<u64>,
+    idmap: Option<(u32, u32)>,
     virtual_entries: Vec<VirtualDirEntry>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
@@ -69,6 +70,7 @@ impl Fs {
         exit_code: Arc<AtomicI32>,
         read_only: bool,
         quota_bytes: Option<u64>,
+        idmap: Option<(u32, u32)>,
         virtual_entries: Vec<VirtualDirEntry>,
     ) -> super::Result<Fs> {
         let avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
@@ -105,6 +107,7 @@ impl Fs {
             passthrough_cfg: fs_cfg,
             read_only,
             quota_bytes,
+            idmap,
             virtual_entries,
             worker_thread: None,
             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
@@ -219,6 +222,7 @@ impl VirtioDevice for Fs {
             self.passthrough_cfg.clone(),
             self.read_only,
             self.quota_bytes,
+            self.idmap,
             virtual_entries,
             self.worker_stopfd.try_clone().unwrap(),
             self.exit_code.clone(),

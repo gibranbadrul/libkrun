@@ -1982,6 +1982,7 @@ fn attach_fs_devices(
                 exit_code.clone(),
                 config.read_only,
                 config.quota_bytes,
+                config.idmap,
                 config.virtual_entries.clone(),
             )
             .unwrap(),

@@ -15,6 +15,10 @@ pub struct FsDeviceConfig {
     /// Bounds the logical size of the shared directory: a write past it
     /// fails with ENOSPC. None for no bound.
     pub quota_bytes: Option<u64>,
+    /// The guest's user and group that stand for the server's own: requests
+    /// from them are served as the server's user, and files the server's
+    /// user owns appear as theirs. None to pass IDs through.
+    pub idmap: Option<(u32, u32)>,
     #[cfg(not(feature = "aws-nitro"))]
     pub virtual_entries: Vec<VirtualDirEntry>,
 }

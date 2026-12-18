@@ -405,6 +405,25 @@ int32_t krun_add_virtiofs4(uint32_t ctx_id, const char *c_tag,
 int32_t krun_set_virtiofs_quota(uint32_t ctx_id, const char *c_tag,
                                 uint64_t quota_bytes);
 
+/*
+ * Makes a virtio-fs share added before show the server's own user and group
+ * as "guest_uid" and "guest_gid", and serve requests from them as the
+ * server's own. A guest workload running as that user can then use a share
+ * the host's user owns, without the server having any privilege.
+ *
+ * Arguments:
+ *  "ctx_id"         - the configuration context ID.
+ *  "c_tag"          - the tag the share was added with.
+ *  "guest_uid"      - the guest user that stands for the server's user.
+ *  "guest_gid"      - the guest group that stands for the server's group.
+ *
+ * Returns:
+ *  Zero on success or a negative error number on failure: -ENOENT if no share
+ *  with a host directory has the tag.
+ */
+int32_t krun_set_virtiofs_idmap(uint32_t ctx_id, const char *c_tag,
+                                uint32_t guest_uid, uint32_t guest_gid);
+
 /* Send the VFKIT magic after establishing the connection,
    as required by gvproxy in vfkit mode. */
 #define NET_FLAG_VFKIT (1 << 0)

@@ -624,6 +624,7 @@ pub unsafe extern "C" fn krun_set_root(ctx_id: u32, c_root_path: *const c_char) 
                 shm_size: Some(1 << 29),
                 read_only: false,
                 quota_bytes: None,
+                idmap: None,
                 virtual_entries: {
                     #[allow(unused_mut)]
                     let mut v = Vec::new();
@@ -662,6 +663,42 @@ pub unsafe extern "C" fn krun_add_virtiofs2(
     shm_size: u64,
 ) -> i32 {
     krun_add_virtiofs4(ctx_id, c_tag, c_path, shm_size, false, 0)
+}
+
+/// Makes the virtio-fs share `c_tag`, which must already be added, show the
+/// server's own user and group as `guest_uid` and `guest_gid`, and serve
+/// requests from them as the server's own. A guest workload running as that
+/// user can then use a share the host's user owns, without the server
+/// having any privilege.
+#[allow(clippy::missing_safety_doc)]
+#[no_mangle]
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+pub unsafe extern "C" fn krun_set_virtiofs_idmap(
+    ctx_id: u32,
+    c_tag: *const c_char,
+    guest_uid: u32,
+    guest_gid: u32,
+) -> i32 {
+    if c_tag.is_null() {
+        return -libc::EINVAL;
+    }
+    let tag = match CStr::from_ptr(c_tag).to_str() {
+        Ok(tag) => tag,
+        Err(_) => return -libc::EINVAL,
+    };
+    match CTX_MAP.lock().unwrap().entry(ctx_id) {
+        Entry::Occupied(mut ctx_cfg) => {
+            let cfg = ctx_cfg.get_mut();
+            match cfg.vmr.fs.iter_mut().find(|fs| fs.fs_id == tag) {
+                Some(fs) if fs.shared_dir.is_some() => {
+                    fs.idmap = Some((guest_uid, guest_gid));
+                    KRUN_SUCCESS
+                }
+                _ => -libc::ENOENT,
+            }
+        }
+        Entry::Vacant(_) => -libc::ENOENT,
+    }
 }
 
 /// Bounds the logical size of the virtio-fs share `c_tag`, which must
@@ -771,6 +808,7 @@ pub unsafe extern "C" fn krun_add_virtiofs4(
                 shm_size: shm,
                 read_only,
                 quota_bytes: None,
+                idmap: None,
                 virtual_entries,
             });
         }
@@ -2528,6 +2566,7 @@ pub unsafe extern "C" fn krun_set_root_disk_remount(
                 shm_size: Some(1 << 29),
                 read_only: false,
                 quota_bytes: None,
+                idmap: None,
                 virtual_entries,
             });
 

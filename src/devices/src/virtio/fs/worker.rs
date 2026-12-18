@@ -17,6 +17,7 @@ use super::super::{FsError, Queue};
 use super::augment_fs::AugmentFs;
 use super::defs::{HPQ_INDEX, REQ_INDEX};
 use super::descriptor_utils::{Reader, Writer};
+use super::idmap::{IdMapFs, IdMapping};
 use super::inode_alloc::InodeAllocator;
 use super::null_fs::NullFs;
 use super::passthrough::{self, PassthroughFs};
@@ -27,9 +28,9 @@ use super::virtual_entry::VirtualDirEntry;
 use crate::virtio::{InterruptTransport, VirtioShmRegion};
 
 enum FsServer {
-    ReadWrite(Server<AugmentFs<PassthroughFs>>),
-    ReadOnly(Server<AugmentFs<PassthroughFsRo>>),
-    Quota(Server<AugmentFs<PassthroughFsQuota>>),
+    ReadWrite(Server<AugmentFs<IdMapFs<PassthroughFs>>>),
+    ReadOnly(Server<AugmentFs<IdMapFs<PassthroughFsRo>>>),
+    Quota(Server<AugmentFs<IdMapFs<PassthroughFsQuota>>>),
     Null(Server<AugmentFs<NullFs>>),
 }
 
@@ -110,15 +111,17 @@ impl FsWorker {
         passthrough_cfg: Option<passthrough::Config>,
         read_only: bool,
         quota_bytes: Option<u64>,
+        idmap: Option<(u32, u32)>,
         virtual_entries: Vec<VirtualDirEntry>,
         stop_fd: EventFd,
         exit_code: Arc<AtomicI32>,
         #[cfg(target_os = "macos")] map_sender: Option<Sender<WorkerMessage>>,
     ) -> Result<Self, io::Error> {
         let inode_alloc = Arc::new(InodeAllocator::new());
+        let mapping = idmap.map(|(uid, gid)| IdMapping::for_this_process(uid, gid));
         let server = match passthrough_cfg {
             Some(cfg) if read_only => {
-                let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
+                let inner = IdMapFs::new(PassthroughFsRo::new(cfg, inode_alloc.clone())?, mapping);
                 FsServer::ReadOnly(Server::new(AugmentFs::new(
                     inner,
                     &inode_alloc,
@@ -127,7 +130,10 @@ impl FsWorker {
             }
             Some(cfg) if quota_bytes.is_some() => {
                 let limit = quota_bytes.unwrap_or(u64::MAX);
-                let inner = PassthroughFsQuota::new(cfg, limit, inode_alloc.clone())?;
+                let inner = IdMapFs::new(
+                    PassthroughFsQuota::new(cfg, limit, inode_alloc.clone())?,
+                    mapping,
+                );
                 FsServer::Quota(Server::new(AugmentFs::new(
                     inner,
                     &inode_alloc,
@@ -135,7 +141,7 @@ impl FsWorker {
                 )))
             }
             Some(cfg) => {
-                let inner = PassthroughFs::new(cfg, inode_alloc.clone())?;
+                let inner = IdMapFs::new(PassthroughFs::new(cfg, inode_alloc.clone())?, mapping);
                 FsServer::ReadWrite(Server::new(AugmentFs::new(
                     inner,
                     &inode_alloc,
